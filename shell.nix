@@ -7,11 +7,11 @@ pkgs.mkShell {
     podman
   ];
   shellHook = ''
-    git config set core.hooksPath githooks
-
     rustup default stable
-    rustup component add rust-src
+    rustup component add rust-src rustfmt clippy
     rustup target add x86_64-unknown-linux-gnu
+
+    git config set core.hooksPath githooks
   '';
   GIT_COMMIT_MSG_SCOPES = "lib devenv docs misc";
 }
