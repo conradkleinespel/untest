@@ -61,7 +61,7 @@ fn process_entry(
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if path.extension().map_or(false, |ext| ext == "rs") {
+        if path.extension().is_some_and(|ext| ext == "rs") {
             let content = fs::read_to_string(path)?;
             let stripped = strip_test_file(&content)?;
             fs::write(&output_path, stripped)?;
@@ -85,9 +85,7 @@ fn should_include_entry(entry: &Path, input_dir: &Path, excludes: &[String]) -> 
     let path_str = entry.to_string_lossy();
 
     for exclude in excludes {
-        if exclude.starts_with('/') {
-            // Absolute-style path: check if it matches the start of the relative path
-            let pattern = &exclude[1..];
+        if let Some(pattern) = exclude.strip_prefix('/') {
             if relative_path_str == pattern
                 || relative_path_str.starts_with(&format!("{}/", pattern))
             {
@@ -114,13 +112,13 @@ fn get_lines_to_remove(file: &syn::File) -> Vec<(usize, usize)> {
     let mut lines_to_remove: Vec<(usize, usize)> = Vec::new();
 
     for item in &file.items {
-        if let Some(attrs) = get_item_attrs(item) {
-            if has_cfg_test(attrs) {
-                // Get the span of this item
-                let start = item.span().start();
-                let end = item.span().end();
-                lines_to_remove.push((start.line, end.line));
-            }
+        if let Some(attrs) = get_item_attrs(item)
+            && has_cfg_test(attrs)
+        {
+            // Get the span of this item
+            let start = item.span().start();
+            let end = item.span().end();
+            lines_to_remove.push((start.line, end.line));
         }
     }
     lines_to_remove
@@ -225,14 +223,12 @@ fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
             return true;
         }
 
-        if attr.path().is_ident("cfg") {
-            if let Ok(meta) = attr.parse_args::<syn::Expr>() {
-                if expr_contains_test(&meta) {
-                    return true;
-                }
-            }
+        if attr.path().is_ident("cfg")
+            && let Ok(meta) = attr.parse_args::<syn::Expr>()
+            && expr_contains_test(&meta)
+        {
+            return true;
         }
-
         if attr.path().is_ident("cfg_attr") {
             let mut is_test = false;
             let _ = attr.parse_nested_meta(|meta| {
@@ -274,12 +270,11 @@ fn expr_contains_test(expr: &syn::Expr) -> bool {
             expr_contains_test(&binary.left) || expr_contains_test(&binary.right)
         }
         syn::Expr::Call(call) => {
-            if let syn::Expr::Path(path) = &*call.func {
-                if let Some(ident) = path.path.get_ident() {
-                    if ident == "all" || ident == "any" || ident == "not" {
-                        return call.args.iter().any(expr_contains_test);
-                    }
-                }
+            if let syn::Expr::Path(path) = &*call.func
+                && let Some(ident) = path.path.get_ident()
+                && (ident == "all" || ident == "any" || ident == "not")
+            {
+                return call.args.iter().any(expr_contains_test);
             }
             false
         }
@@ -290,7 +285,6 @@ fn expr_contains_test(expr: &syn::Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_strip_simple_test_fn() {
         let input = r#"fn production_code() {}
