@@ -6,6 +6,24 @@ use syn::Item;
 use syn::spanned::Spanned;
 use walkdir::WalkDir;
 
+#[derive(Debug, thiserror::Error)]
+enum UntestError {
+    #[error("failed to walk directory: {0}")]
+    Walk(#[from] walkdir::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse rust source: {0}")]
+    Parse(#[from] syn::Error),
+    #[error("failed to compute relative path for {path:?}")]
+    StripPrefix {
+        path: PathBuf,
+        #[source]
+        source: std::path::StripPrefixError,
+    },
+    #[error("output directory is required unless --in-place is set")]
+    MissingOutput,
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
@@ -13,60 +31,130 @@ struct Cli {
     pub input: PathBuf,
 
     /// Output directory
-    pub output: PathBuf,
+    #[arg(required_unless_present = "in_place", conflicts_with = "in_place")]
+    pub output: Option<PathBuf>,
+
+    /// Strip tests in place instead of writing to an output directory
+    #[arg(short, long)]
+    pub in_place: bool,
 
     /// Paths to exclude (relative to input directory or absolute)
     #[arg(short, long)]
     pub exclude: Vec<String>,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[cfg_attr(test, mockall::automock)]
+trait TreeWriter {
+    fn create_directory(&mut self, relative_path: &Path) -> Result<(), UntestError>;
+    fn write_file(&mut self, relative_path: &Path, content: &[u8]) -> Result<(), UntestError>;
+    fn copy_file(&mut self, relative_path: &Path) -> Result<(), UntestError>;
+}
+
+struct CopyWriter {
+    input_root: PathBuf,
+    output_root: PathBuf,
+}
+
+impl TreeWriter for CopyWriter {
+    fn create_directory(&mut self, relative_path: &Path) -> Result<(), UntestError> {
+        fs::create_dir_all(self.output_root.join(relative_path))?;
+        Ok(())
+    }
+
+    fn write_file(&mut self, relative_path: &Path, content: &[u8]) -> Result<(), UntestError> {
+        let output_path = self.output_root.join(relative_path);
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&output_path, content)?;
+        Ok(())
+    }
+
+    fn copy_file(&mut self, relative_path: &Path) -> Result<(), UntestError> {
+        let input_path = self.input_root.join(relative_path);
+        let output_path = self.output_root.join(relative_path);
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&input_path, &output_path)?;
+        Ok(())
+    }
+}
+
+struct InPlaceWriter {
+    root: PathBuf,
+}
+
+impl TreeWriter for InPlaceWriter {
+    fn create_directory(&mut self, _relative_path: &Path) -> Result<(), UntestError> {
+        Ok(())
+    }
+
+    fn write_file(&mut self, relative_path: &Path, content: &[u8]) -> Result<(), UntestError> {
+        fs::write(self.root.join(relative_path), content)?;
+        Ok(())
+    }
+
+    fn copy_file(&mut self, _relative_path: &Path) -> Result<(), UntestError> {
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), UntestError> {
     let cli = Cli::parse();
 
-    let input_dir = cli.input;
-    let output_dir = cli.output;
-    let excludes = cli.exclude;
-
-    println!("Stripping tests from {:?} to {:?}", input_dir, output_dir);
-
-    fs::create_dir_all(&output_dir)?;
-
-    for entry in WalkDir::new(&input_dir)
-        .into_iter()
-        .filter_entry(|e| should_include_entry(e.path(), &input_dir, &excludes))
-    {
-        let entry = entry?;
-        let path = entry.path();
-        println!("Entry {:?}", entry);
-
-        process_entry(path, &input_dir, &output_dir)?;
+    match (cli.in_place, cli.output) {
+        (true, _) => {
+            println!("Stripping tests in place in {:?}", cli.input);
+            let mut writer = InPlaceWriter {
+                root: cli.input.clone(),
+            };
+            strip_tree(&cli.input, &mut writer, &cli.exclude)?;
+        }
+        (false, Some(output_dir)) => {
+            println!("Stripping tests from {:?} to {:?}", cli.input, output_dir);
+            fs::create_dir_all(&output_dir)?;
+            let mut writer = CopyWriter {
+                input_root: cli.input.clone(),
+                output_root: output_dir,
+            };
+            strip_tree(&cli.input, &mut writer, &cli.exclude)?;
+        }
+        (false, None) => return Err(UntestError::MissingOutput),
     }
 
     println!("Test stripping complete");
     Ok(())
 }
 
-fn process_entry(
-    path: &Path,
+fn strip_tree<W: TreeWriter>(
     input_dir: &Path,
-    output_dir: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let relative_path = path.strip_prefix(input_dir)?;
-    let output_path = output_dir.join(relative_path);
-    println!("Output path will be {:?}", output_path);
+    writer: &mut W,
+    excludes: &[String],
+) -> Result<(), UntestError> {
+    for entry in WalkDir::new(input_dir)
+        .into_iter()
+        .filter_entry(|e| should_include_entry(e.path(), input_dir, excludes))
+    {
+        let entry = entry?;
+        let path = entry.path();
+        println!("Entry {:?}", entry);
 
-    if path.is_dir() {
-        fs::create_dir_all(&output_path)?;
-    } else {
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if path.extension().is_some_and(|ext| ext == "rs") {
+        let relative_path = path
+            .strip_prefix(input_dir)
+            .map_err(|source| UntestError::StripPrefix {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        if path.is_dir() {
+            writer.create_directory(relative_path)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
             let content = fs::read_to_string(path)?;
             let stripped = strip_test_file(&content)?;
-            fs::write(&output_path, stripped)?;
+            writer.write_file(relative_path, stripped.as_bytes())?;
         } else {
-            fs::copy(path, &output_path)?;
+            writer.copy_file(relative_path)?;
         }
     }
     Ok(())
@@ -102,7 +190,7 @@ fn should_include_entry(entry: &Path, input_dir: &Path, excludes: &[String]) -> 
     true
 }
 
-fn strip_test_file(content: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn strip_test_file(content: &str) -> Result<String, UntestError> {
     let file = syn::parse_file(content)?;
     let lines_to_remove = get_lines_to_remove(&file);
     Ok(apply_line_removals(content, &lines_to_remove))
@@ -502,43 +590,132 @@ fn prod() {}
     }
 
     #[test]
-    fn test_process_entry_file() {
-        let temp = std::env::temp_dir().join("untest_test_file");
-        let input_dir = temp.join("input");
-        let output_dir = temp.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
+    fn test_orchestration_strips_and_writes_through_trait() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_dir = temp.path().join("input");
+        fs::create_dir_all(input_dir.join("src")).unwrap();
+        fs::write(
+            input_dir.join("lib.rs"),
+            "fn prod() {}\n#[test]\nfn t() {}\n",
+        )
+        .unwrap();
+        fs::write(input_dir.join("notes.txt"), "some notes").unwrap();
+        fs::write(
+            input_dir.join("src").join("main.rs"),
+            "fn main() {}\n#[cfg(test)]\nmod tests {}\n",
+        )
+        .unwrap();
 
-        let file_path = input_dir.join("lib.rs");
-        let content = "fn prod() {}\n#[test]\nfn t() {}";
-        fs::write(&file_path, content).unwrap();
+        let mut mock = MockTreeWriter::new();
+        mock.expect_create_directory()
+            .withf(|path| path == Path::new(""))
+            .times(1)
+            .returning(|_| Ok(()));
+        mock.expect_create_directory()
+            .withf(|path| path == Path::new("src"))
+            .times(1)
+            .returning(|_| Ok(()));
+        mock.expect_write_file()
+            .withf(|path, content| {
+                path == Path::new("lib.rs") && content == b"fn prod() {}\n".as_slice()
+            })
+            .times(1)
+            .returning(|_, _| Ok(()));
+        mock.expect_write_file()
+            .withf(|path, content| {
+                path == Path::new("src/main.rs") && content == b"fn main() {}\n".as_slice()
+            })
+            .times(1)
+            .returning(|_, _| Ok(()));
+        mock.expect_copy_file()
+            .withf(|path| path == Path::new("notes.txt"))
+            .times(1)
+            .returning(|_| Ok(()));
 
-        process_entry(&file_path, &input_dir, &output_dir).unwrap();
-
-        let output_path = output_dir.join("lib.rs");
-        assert!(output_path.exists());
-        let output_content = fs::read_to_string(output_path).unwrap();
-        assert_eq!(output_content, "fn prod() {}");
-
-        fs::remove_dir_all(temp).unwrap();
+        strip_tree(&input_dir, &mut mock, &[]).unwrap();
     }
 
     #[test]
-    fn test_process_entry_copy_non_rs() {
-        let temp = std::env::temp_dir().join("untest_test_copy");
-        let input_dir = temp.join("input");
-        let output_dir = temp.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
+    fn test_orchestration_never_visits_excluded_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_dir = temp.path().join("input");
+        fs::create_dir_all(input_dir.join(".git")).unwrap();
+        fs::write(input_dir.join(".git").join("config"), "git config").unwrap();
+        fs::write(input_dir.join("ignored.txt"), "ignored").unwrap();
+        fs::write(input_dir.join("keep.txt"), "kept").unwrap();
 
-        let file_path = input_dir.join("README.md");
-        let content = "Just a readme";
-        fs::write(&file_path, content).unwrap();
+        let mut mock = MockTreeWriter::new();
+        mock.expect_create_directory()
+            .withf(|path| path == Path::new(""))
+            .times(1)
+            .returning(|_| Ok(()));
+        mock.expect_copy_file()
+            .withf(|path| path == Path::new("keep.txt"))
+            .times(1)
+            .returning(|_| Ok(()));
 
-        process_entry(&file_path, &input_dir, &output_dir).unwrap();
+        strip_tree(
+            &input_dir,
+            &mut mock,
+            &["ignored.txt".to_string()],
+        )
+        .unwrap();
+    }
 
-        let output_path = output_dir.join("README.md");
-        assert!(output_path.exists());
-        assert_eq!(fs::read_to_string(output_path).unwrap(), content);
+    #[test]
+    fn test_copy_writer_writes_to_output_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_dir = temp.path().join("input");
+        let output_dir = temp.path().join("output");
+        fs::create_dir_all(input_dir.join("src")).unwrap();
+        let rust_content = "fn prod() {}\n#[test]\nfn t() {}\n";
+        fs::write(input_dir.join("src").join("lib.rs"), rust_content).unwrap();
+        fs::write(input_dir.join("notes.txt"), "some notes").unwrap();
 
-        fs::remove_dir_all(temp).unwrap();
+        let mut writer = CopyWriter {
+            input_root: input_dir.clone(),
+            output_root: output_dir.clone(),
+        };
+        strip_tree(&input_dir, &mut writer, &[]).unwrap();
+
+        assert!(output_dir.join("src").is_dir());
+        assert_eq!(
+            fs::read_to_string(output_dir.join("src").join("lib.rs")).unwrap(),
+            "fn prod() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(output_dir.join("notes.txt")).unwrap(),
+            "some notes"
+        );
+    }
+
+    #[test]
+    fn test_in_place_writer_strips_only_included_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_dir = temp.path().join("input");
+        fs::create_dir_all(input_dir.join("src")).unwrap();
+        let rust_content = "fn prod() {}\n#[test]\nfn t() {}\n";
+        let excluded_content = "fn prod() {}\n#[test]\nfn t() {}\n";
+        fs::write(input_dir.join("src").join("lib.rs"), rust_content).unwrap();
+        fs::write(input_dir.join("excluded.rs"), excluded_content).unwrap();
+        fs::write(input_dir.join("notes.txt"), "some notes").unwrap();
+
+        let mut writer = InPlaceWriter {
+            root: input_dir.clone(),
+        };
+        strip_tree(&input_dir, &mut writer, &["/excluded.rs".to_string()]).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(input_dir.join("src").join("lib.rs")).unwrap(),
+            "fn prod() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(input_dir.join("excluded.rs")).unwrap(),
+            excluded_content
+        );
+        assert_eq!(
+            fs::read_to_string(input_dir.join("notes.txt")).unwrap(),
+            "some notes"
+        );
     }
 }
