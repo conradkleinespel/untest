@@ -12,7 +12,7 @@ name: Rust
 
 jobs:
   test:
-    name: Test on ubuntu-latest
+    name: Test untest on ubuntu-latest
     runs-on: ubuntu-latest
 
     steps:
@@ -42,7 +42,7 @@ jobs:
         run: cargo test --verbose
 
   deny-licenses:
-    name: License Check
+    name: License Check untest
     runs-on: ubuntu-latest
 
     steps:
